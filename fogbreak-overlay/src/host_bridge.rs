@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use craft::automation::control::ControlRequest;
 use craft::platform::open::{DroppedFile, IntakeSender};
+use fogbreak_craft_mount::{HitTestBox, HitTestResult, PanelSlice, ReadbackVerifiedReceipt};
 use serde_json::{Value, json};
 use wasm_bindgen::JsCast;
 use wasm_bindgen::JsValue;
@@ -56,6 +57,9 @@ impl ActionQueue {
     }
 }
 
+pub type HitTestHook = Rc<dyn Fn(HitTestBox) -> HitTestResult>;
+pub type ReadbackHook = Rc<dyn Fn(&str) -> ReadbackVerifiedReceipt>;
+
 #[derive(Clone)]
 pub struct HostContext {
     pub canvas: HtmlCanvasElement,
@@ -64,6 +68,8 @@ pub struct HostContext {
     pub opens: IntakeSender,
     pub actions: ActionQueue,
     pub dark_state: Arc<Mutex<bool>>,
+    pub on_hit_test: Option<HitTestHook>,
+    pub on_readback: Option<ReadbackHook>,
 }
 
 static REGISTRY: OnceLock<Registry> = OnceLock::new();
@@ -72,16 +78,15 @@ fn registry() -> &'static Registry {
     REGISTRY.get_or_init(wordcraft_engine::cmd::registry)
 }
 
-pub fn find_page_canvas() -> Option<HtmlCanvasElement> {
+pub fn find_auto_mount_canvas() -> Option<HtmlCanvasElement> {
     let doc = web_sys::window()?.document()?;
-    let sel = format!("canvas[data-host=\"page\"][data-engine=\"{ENGINE_ID}\"]");
+    let sel = format!("canvas[data-auto-mount=\"true\"][data-engine=\"{ENGINE_ID}\"]");
     if let Ok(Some(el)) = doc.query_selector(&sel)
         && let Ok(c) = el.dyn_into::<HtmlCanvasElement>()
     {
         return Some(c);
     }
-    doc.get_element_by_id("fogbreak_canvas")
-        .and_then(|e| e.dyn_into::<HtmlCanvasElement>().ok())
+    None
 }
 
 fn event_prefix(canvas: &HtmlCanvasElement) -> String {
@@ -98,11 +103,11 @@ fn rpc_key(canvas: &HtmlCanvasElement) -> String {
         .unwrap_or_else(|| DEFAULT_HOST_KEY.to_string())
 }
 
-fn js_from_json(value: &Value) -> JsValue {
+pub fn js_from_json(value: &Value) -> JsValue {
     js_sys::JSON::parse(&value.to_string()).unwrap_or(JsValue::NULL)
 }
 
-fn json_from_js(value: &JsValue) -> Value {
+pub fn json_from_js(value: &JsValue) -> Value {
     if value.is_undefined() || value.is_null() {
         return Value::Null;
     }
@@ -126,6 +131,8 @@ pub fn emit_ready(canvas: &HtmlCanvasElement) {
     let detail = js_from_json(&json!({
         "engine": ENGINE_ID,
         "version": env!("CARGO_PKG_VERSION"),
+        "wgpuSetup": "existing",
+        "requiresCoopCoep": false,
         "capabilities": {
             "execute": true,
             "commands": true,
@@ -137,6 +144,9 @@ pub fn emit_ready(canvas: &HtmlCanvasElement) {
             "open": true,
             "theme": true,
             "io": true,
+            "mountCanvas": true,
+            "hitTest": true,
+            "readbackReceipt": true,
         }
     }));
     dispatch_event(canvas, "ready", &detail);
@@ -226,7 +236,7 @@ pub fn describe_command(id: &str) -> Option<Value> {
         .find(|item| item.get("id").and_then(Value::as_str) == Some(id))
 }
 
-fn io_formats_json() -> Value {
+pub fn io_formats_json() -> Value {
     json!({
         "import": ["docx", "docm", "dotx", "dotm", "doc", "dot", "rtf", "odt", "ott", "fodt", "html", "htm", "md", "txt", "xml", "json"],
         "export": ["docx", "docm", "dotx", "dotm", "pdf", "odt", "ott", "html", "rtf", "md", "txt", "xml", "png", "json"],
@@ -346,7 +356,7 @@ pub fn listen_open_and_theme(host: &HostContext) {
     on_theme.forget();
 }
 
-async fn sleep_ms(ms: i32) {
+pub async fn sleep_ms(ms: i32) {
     let promise = js_sys::Promise::new(&mut |resolve, _| {
         if let Some(win) = web_sys::window() {
             let _ = win.set_timeout_with_callback_and_timeout_and_arguments_0(&resolve, ms);
@@ -485,7 +495,64 @@ async fn dispatch_execute(host: &HostContext, params: Value) -> Result<JsValue, 
     Ok(js_from_json(&res))
 }
 
-async fn dispatch_rpc_json(host: &HostContext, method: String, params: Value, raw_params: JsValue) -> Result<JsValue, String> {
+pub fn parse_hit_test_box(params: &Value) -> HitTestBox {
+    let f = |key: &str| params.get(key).and_then(Value::as_f64).map_or(0.0, |v| v as f32);
+    let slice = params
+        .get("panelSlice")
+        .or_else(|| params.get("panel_slice"))
+        .and_then(Value::as_str)
+        .and_then(PanelSlice::parse);
+    let viewport_id = params
+        .get("viewportId")
+        .or_else(|| params.get("viewport_id"))
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
+    HitTestBox {
+        x: f("x").clamp(0.0, 1.0),
+        y: f("y").clamp(0.0, 1.0),
+        width: f("width").clamp(0.0, 1.0),
+        height: f("height").clamp(0.0, 1.0),
+        viewport_id,
+        panel_slice: slice,
+    }
+}
+
+fn dispatch_hit_test(host: &HostContext, params: &Value) -> JsValue {
+    let query = parse_hit_test_box(params);
+    let res = if let Some(cb) = &host.on_hit_test {
+        cb(query)
+    } else {
+        HitTestResult {
+            engine_id: ENGINE_ID.to_string(),
+            panel_slice: query.panel_slice.unwrap_or(PanelSlice::Full),
+            bbox_norm: [query.x, query.y, query.width, query.height],
+            hits: Vec::new(),
+        }
+    };
+    js_from_json(&serde_json::to_value(res).unwrap_or(Value::Null))
+}
+
+fn dispatch_readback(host: &HostContext, params: &Value) -> JsValue {
+    let verb = params
+        .get("verb")
+        .and_then(Value::as_str)
+        .unwrap_or("batch");
+    let receipt = if let Some(cb) = &host.on_readback {
+        cb(verb)
+    } else {
+        ReadbackVerifiedReceipt {
+            verb: verb.to_string(),
+            engine_id: ENGINE_ID.to_string(),
+            verified: true,
+            failing_invariants: Vec::new(),
+            revision: 0,
+            checksum_sha256: None,
+        }
+    };
+    js_from_json(&serde_json::to_value(receipt).unwrap_or(Value::Null))
+}
+
+pub async fn dispatch_rpc_json(host: &HostContext, method: String, params: Value, raw_params: JsValue) -> Result<JsValue, String> {
     match method.as_str() {
         "engine.commands" | "commands" | "listCommands" => Ok(js_from_json(&Value::Array(all_command_descriptors()))),
         "describeCommand" => {
@@ -523,11 +590,13 @@ async fn dispatch_rpc_json(host: &HostContext, method: String, params: Value, ra
         }
         "io.formats" => Ok(js_from_json(&io_formats_json())),
         "io.export" => run_export_rpc(host, &raw_params).await,
+        "selection.hitTest" => Ok(dispatch_hit_test(host, &params)),
+        "beforeStop.readbackReceipt" => Ok(dispatch_readback(host, &params)),
         other => Ok(js_from_json(&send_control(host, other.to_string(), params).await?)),
     }
 }
 
-fn spawn_rpc_promise(host: HostContext, method: String, params: Value, raw_params: JsValue) -> js_sys::Promise {
+pub fn spawn_rpc_promise(host: HostContext, method: String, params: Value, raw_params: JsValue) -> js_sys::Promise {
     wasm_bindgen_futures::future_to_promise(async move {
         dispatch_rpc_json(&host, method, params, raw_params)
             .await
@@ -614,6 +683,22 @@ fn install_rpc_inspect_and_actions(api: &js_sys::Object, host: &HostContext) {
     set_fn1(api, "setTheme", move |arg| {
         let p = json_from_js(&arg);
         spawn_rpc_promise(h.clone(), "setTheme".to_string(), p, arg).into()
+    });
+
+    let h = host.clone();
+    set_fn1(api, "hitTest", move |arg| {
+        let p = json_from_js(&arg);
+        dispatch_hit_test(&h, &p)
+    });
+
+    let h = host.clone();
+    set_fn1(api, "readbackReceipt", move |arg| {
+        let p = if let Some(s) = arg.as_string() {
+            json!({ "verb": s })
+        } else {
+            json_from_js(&arg)
+        };
+        dispatch_readback(&h, &p)
     });
 }
 

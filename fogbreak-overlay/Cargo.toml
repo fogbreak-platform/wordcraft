@@ -18,8 +18,12 @@ wordcraft-engine = { workspace = true }
 wordcraft-ui-egui = { workspace = true }
 wordcraft-doc = { workspace = true }
 wordcraft-fonts = { workspace = true }
+wordcraft-layout = { workspace = true }
+fogbreak-craft-theme = { path = "../../craft-theme" }
+fogbreak-craft-mount = { path = "../../craft-mount" }
 craft = { workspace = true, features = ["web-api", "web-host", "platform-browser", "platform-appearance", "platform-clipboard", "automation", "print", "settings", "ui", "window"] }
 egui = { workspace = true }
+serde = { workspace = true }
 serde_json = { workspace = true }
 log = { workspace = true }
 
